@@ -228,14 +228,22 @@ class ProxmoxWatchdog
     var url = string.format("%s?power=%.1f&total=%.3f&status=%s%s", 
                             base_url, self.last_power, total_kwh, prefix, self.last_status_msg)
     
+    # Freien Heap-Speicher für TLS-Handshake bereinigen
+    tasmota.gc()
+    
     var wc = webclient()
-    wc.set_timeouts(3000, 3000)
-    wc.begin(url)
+    wc.set_timeouts(8000, 8000)
+    if !wc.begin(url)
+      print("Watchdog: Google Sheets URL ungültig oder TLS-Init fehlgeschlagen")
+      return
+    end
     var code = wc.GET()
     wc.close()
 
-    if code != 302 && code != 200
-      print("Watchdog: Google Sheets Log Fehler, HTTP-Code:", code)
+    if code == 302 || code == 200
+      print("Watchdog: Google Sheets Log OK")
+    else
+      print("Watchdog: Google Sheets Log Fehler, Code:", code)
     end
   end
 
