@@ -9,6 +9,8 @@ class ProxmoxWatchdog
   var pve_node
   var pve_api_token
   var kuma_push_url
+  var gsheet_push_url
+  var gsheet_interval_ticks
   var git_raw_url
   
   var dry_run
@@ -24,6 +26,7 @@ class ProxmoxWatchdog
 
   # === INTERNE LAUFZEIT-VARIABLEN ===
   var tick_count
+  var gsheet_tick_count
   var fail_count
   var cooldown_count
   var reboot_locked
@@ -35,6 +38,7 @@ class ProxmoxWatchdog
   def init()
     self.simulate_freeze = false
     self.tick_count = 0
+    self.gsheet_tick_count = 0
     self.fail_count = 0
     self.cooldown_count = 0
     self.reboot_locked = false
@@ -76,30 +80,34 @@ class ProxmoxWatchdog
     end
 
     # Werte zuweisen (mit sicheren Standardwerten als Fallback)
-    self.pve_host         = str(self.get_val(c, "pve_host", "https://192.168.1.100:8006"))
-    self.pve_node         = str(self.get_val(c, "pve_node", "pve"))
-    self.pve_api_token    = str(self.get_val(c, "pve_api_token", ""))
-    self.kuma_push_url    = str(self.get_val(c, "kuma_push_url", ""))
-    self.git_raw_url      = str(self.get_val(c, "git_raw_url", ""))
+    self.pve_host              = str(self.get_val(c, "pve_host", "https://192.168.1.100:8006"))
+    self.pve_node              = str(self.get_val(c, "pve_node", "pve"))
+    self.pve_api_token         = str(self.get_val(c, "pve_api_token", ""))
+    self.kuma_push_url         = str(self.get_val(c, "kuma_push_url", ""))
+    self.gsheet_push_url       = str(self.get_val(c, "gsheet_push_url", ""))
+    self.gsheet_interval_ticks = int(self.get_val(c, "gsheet_interval_ticks", 1))
+    self.git_raw_url           = str(self.get_val(c, "git_raw_url", ""))
     
-    self.dry_run          = bool(self.get_val(c, "dry_run", true))
-    self.check_interval_s = int(self.get_val(c, "check_interval_s", 60))
-    self.freeze_min_watts = real(self.get_val(c, "freeze_min_watts", 75.0))
-    self.freeze_max_delta = real(self.get_val(c, "freeze_max_delta", 3.0))
-    self.softoff_watts    = real(self.get_val(c, "softoff_watts", 15.0))
-    self.soft_threshold   = int(self.get_val(c, "soft_threshold", 3))
-    self.hard_threshold   = int(self.get_val(c, "hard_threshold", 5))
-    self.off_time_s       = int(self.get_val(c, "off_time_s", 15))
-    self.cooldown_checks  = int(self.get_val(c, "cooldown_checks", 8))
+    self.dry_run               = bool(self.get_val(c, "dry_run", true))
+    self.check_interval_s      = int(self.get_val(c, "check_interval_s", 60))
+    self.freeze_min_watts      = real(self.get_val(c, "freeze_min_watts", 75.0))
+    self.freeze_max_delta      = real(self.get_val(c, "freeze_max_delta", 3.0))
+    self.softoff_watts         = real(self.get_val(c, "softoff_watts", 15.0))
+    self.soft_threshold        = int(self.get_val(c, "soft_threshold", 3))
+    self.hard_threshold        = int(self.get_val(c, "hard_threshold", 5))
+    self.off_time_s            = int(self.get_val(c, "off_time_s", 15))
+    self.cooldown_checks       = int(self.get_val(c, "cooldown_checks", 8))
   end
 
-  # Speichert aktuelle Einstellungen (z.B. wenn dry_run per Konsole geändert wurde) zurück in die config.json
+  # Speichert aktuelle Einstellungen zurück in die config.json
   def save_config()
     var c = {
       "pve_host": self.pve_host,
       "pve_node": self.pve_node,
       "pve_api_token": self.pve_api_token,
       "kuma_push_url": self.kuma_push_url,
+      "gsheet_push_url": self.gsheet_push_url,
+      "gsheet_interval_ticks": self.gsheet_interval_ticks,
       "git_raw_url": self.git_raw_url,
       "dry_run": self.dry_run,
       "check_interval_s": self.check_interval_s,
@@ -142,15 +150,18 @@ class ProxmoxWatchdog
     return false
   end
 
-  def get_current_power()
+  def get_energy_data()
     if self.simulate_freeze
-      return 82.6
+      return [82.6, 0.0]
     end
     var sensors = json.load(tasmota.read_sensors())
     if sensors != nil && sensors.find("ENERGY") != nil
-      return real(sensors["ENERGY"]["Power"])
+      var e = sensors["ENERGY"]
+      var p = e.find("Power") != nil ? real(e["Power"]) : -1.0
+      var t = e.find("Total") != nil ? real(e["Total"]) : 0.0
+      return [p, t]
     end
-    return -1.0
+    return [-1.0, 0.0]
   end
 
   def is_proxmox_alive()
@@ -192,11 +203,10 @@ class ProxmoxWatchdog
     end
   end
 
-def push_kuma(status, msg)
+  def push_kuma(status, msg)
     if self.kuma_push_url == ""
       return
     end
-    # Falls die URL in config.json bereits "?status=..." enthält, am '?' abschneiden:
     var base_url = string.split(self.kuma_push_url, "?")[0]
     
     var wc = webclient()
@@ -207,6 +217,26 @@ def push_kuma(status, msg)
     wc.begin(url)
     var code = wc.GET()
     wc.close()
+  end
+
+  def push_gsheet(total_kwh)
+    if self.gsheet_push_url == ""
+      return
+    end
+    var base_url = string.split(self.gsheet_push_url, "?")[0]
+    var prefix = self.dry_run ? "DRY_" : ""
+    var url = string.format("%s?power=%.1f&total=%.3f&status=%s%s", 
+                            base_url, self.last_power, total_kwh, prefix, self.last_status_msg)
+    
+    var wc = webclient()
+    wc.set_timeouts(3000, 3000)
+    wc.begin(url)
+    var code = wc.GET()
+    wc.close()
+
+    if code != 302 && code != 200
+      print("Watchdog: Google Sheets Log Fehler, HTTP-Code:", code)
+    end
   end
 
   def trigger_power_cycle(reason)
@@ -248,7 +278,9 @@ def push_kuma(status, msg)
     self.tick_count = 0
 
     self.prev_power = self.last_power
-    self.last_power = self.get_current_power()
+    var energy = self.get_energy_data()
+    self.last_power = energy[0]
+    var total_kwh = energy[1]
     var power_delta = math.abs(self.last_power - self.prev_power)
 
     if self.cooldown_count > 0
@@ -293,6 +325,13 @@ def push_kuma(status, msg)
     end
 
     self.push_kuma("up", self.last_status_msg)
+
+    # Google Sheets Logging nach konfiguriertem Tick-Intervall
+    self.gsheet_tick_count += 1
+    if self.gsheet_tick_count >= self.gsheet_interval_ticks
+      self.gsheet_tick_count = 0
+      self.push_gsheet(total_kwh)
+    end
   end
 
   def web_sensor()
