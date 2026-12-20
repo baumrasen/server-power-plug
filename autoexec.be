@@ -2,6 +2,7 @@ import string
 import json
 import math
 import path
+import webserver
 
 class ProxmoxWatchdog
   # === KONFIGURATIONSVARIABLEN (werden aus config.json geladen) ===
@@ -131,12 +132,19 @@ class ProxmoxWatchdog
       return false
     end
     print("Watchdog: Lade neueste autoexec.be von Git...")
-    var code = tasmota.urlfetch(self.git_raw_url, "autoexec.tmp")
+    var code = -1
+    try
+      # urlfetch folgt dem GitHub-Redirect, wirft bei Fehlern aber eine Exception
+      code = tasmota.urlfetch(self.git_raw_url, "autoexec.tmp")
+    except .. as e, m
+      print("Watchdog: Git-Download fehlgeschlagen:", e, m)
+    end
     if code == 200 && path.exists("autoexec.tmp")
       var f = open("autoexec.tmp", "r")
       var content = f.read()
       f.close()
-      if size(content) > 100
+      # Plausibilitätsprüfung: keine HTML-Fehlerseite o.ä. installieren
+      if size(content) > 100 && string.find(content, "class ProxmoxWatchdog") >= 0
         var out = open("autoexec.be", "w")
         out.write(content)
         out.close()
@@ -145,6 +153,10 @@ class ProxmoxWatchdog
         tasmota.set_timer(500, / -> load("autoexec.be"))
         return true
       end
+      print("Watchdog: Heruntergeladene Datei ist kein gültiges Watchdog-Skript!")
+    end
+    if path.exists("autoexec.tmp")
+      path.remove("autoexec.tmp")
     end
     print("Watchdog: Git-Update fehlgeschlagen! HTTP-Code:", code)
     return false
@@ -173,7 +185,10 @@ class ProxmoxWatchdog
     wc.begin(self.pve_host .. "/api2/json/access/domains")
     var code = wc.GET()
     wc.close()
-    return (code > 0)
+    # Nur echte HTTP-Statuscodes zählen als "erreichbar". Bei HTTPS liefert
+    # der Tasmota-Webclient bei Verbindungsfehlern auch POSITIVE Fehlercodes
+    # (z.B. 2), daher reicht "code > 0" nicht aus.
+    return (code >= 100 && code < 600)
   end
 
   def trigger_proxmox_api_reboot()
@@ -355,6 +370,18 @@ class ProxmoxWatchdog
     )
     tasmota.web_send_decimal(msg)
   end
+
+  # Button im Tasmota-Hauptmenü: lädt die aktuelle Skriptversion von Git.
+  # Nutzt den Konsolenbefehl "GitUpdate" über die HTTP-API (/cm), dadurch
+  # ist kein eigener Webserver-Handler nötig (Hot-Reload-sicher).
+  def web_add_main_button()
+    webserver.content_send(
+      "<p></p><button onclick=\"if(confirm('Watchdog-Skript von Git aktualisieren?')){" ..
+      "this.disabled=true;this.innerText='Lade Update...';" ..
+      "fetch('cm?cmnd=GitUpdate').then(r=>r.json()).then(j=>{alert(j.GitUpdate);location.reload();})" ..
+      ".catch(e=>{alert('Fehler: '+e);location.reload();});}\">" ..
+      "Watchdog-Skript von Git aktualisieren</button>")
+  end
 end
 
 # Bestehende Instanz & Befehle sauber entfernen (Hot-Reload-fähig)
@@ -366,5 +393,11 @@ tasmota.remove_cmd("ReloadConfig")
 
 # Neu starten und Tasmota-Konsolenbefehle registrieren
 global.watchdog = ProxmoxWatchdog()
-tasmota.add_cmd("GitUpdate", / -> global.watchdog.update_from_git())
-tasmota.add_cmd("ReloadConfig", / -> global.watchdog.load_config())
+tasmota.add_cmd("GitUpdate", def (cmd, idx, payload)
+  var ok = global.watchdog.update_from_git()
+  tasmota.resp_cmnd(json.dump({"GitUpdate": ok ? "OK - Skript aktualisiert und neu geladen" : "FEHLER - siehe Konsole"}))
+end)
+tasmota.add_cmd("ReloadConfig", def (cmd, idx, payload)
+  global.watchdog.load_config()
+  tasmota.resp_cmnd(json.dump({"ReloadConfig": "OK"}))
+end)
