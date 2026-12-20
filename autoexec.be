@@ -477,6 +477,13 @@ class ProxmoxWatchdog
       "fetch('cm?cmnd=GitUpdate').then(r=>r.json()).then(j=>{alert(j.GitUpdate);location.reload();})" ..
       ".catch(e=>{alert('Fehler: '+e);location.reload();});}\">" ..
       "Watchdog-Skript von Git aktualisieren</button>")
+    # Button: config.json neu einlesen (ohne Neustart der Steckdose)
+    webserver.content_send(
+      "<p></p><button onclick=\"if(confirm('config.json neu laden? Laufzeit-Änderungen (z.B. dry_run) werden überschrieben.')){" ..
+      "this.disabled=true;" ..
+      "fetch('cm?cmnd=ReloadConfig').then(r=>r.json()).then(j=>{alert(j.ReloadConfig);location.reload();})" ..
+      ".catch(e=>{alert('Fehler: '+e);location.reload();});}\">" ..
+      "Watchdog-Konfiguration neu laden</button>")
   end
 end
 
@@ -495,5 +502,6 @@ tasmota.add_cmd("GitUpdate", def (cmd, idx, payload)
 end)
 tasmota.add_cmd("ReloadConfig", def (cmd, idx, payload)
   global.watchdog.load_config()
-  tasmota.resp_cmnd(json.dump({"ReloadConfig": "OK"}))
+  tasmota.resp_cmnd(json.dump({"ReloadConfig": "OK - config.json geladen (" ..
+    (global.watchdog.dry_run ? "TROCKENLAUF" : "SCHARF") .. ")"}))
 end)
