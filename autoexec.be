@@ -402,6 +402,9 @@ class ProxmoxWatchdog
     self.last_power = energy[0]
     var total_kwh = energy[1]
     var power_delta = math.abs(self.last_power - self.prev_power)
+    # Zustand vor diesem Check merken (für Event-Logging in Google Sheets)
+    var prev_fail = self.fail_count
+    var prev_msg  = self.last_status_msg
 
     if self.cooldown_count > 0
       self.cooldown_count -= 1
@@ -429,6 +432,8 @@ class ProxmoxWatchdog
 
         if is_frozen && self.fail_count == self.soft_threshold && !self.soft_reboot_sent
           self.trigger_proxmox_api_reboot()
+          # Ergebnis des API-Reboots an den Fail-Status anhängen statt ihn zu überschreiben
+          self.last_status_msg = string.format("%s_Wait_%d_%s", state_type, self.fail_count, self.last_status_msg)
         end
 
         if self.fail_count >= self.hard_threshold
@@ -447,8 +452,15 @@ class ProxmoxWatchdog
 
     self.push_kuma("up", self.last_status_msg)
 
-    # Google Sheets Logging nach konfiguriertem Tick-Intervall
-    self.gsheet_tick(total_kwh)
+    # Fehlerzähler hat sich geändert (Fail +1 oder Reset auf 0) -> sofort loggen.
+    # Gleichbleibende Meldungen (z.B. dauerhaftes LOCKED_After_Reboot) werden
+    # nicht jede Minute wiederholt, sondern laufen über das normale Intervall.
+    if self.fail_count != prev_fail && self.last_status_msg != prev_msg
+      self.push_gsheet_now()
+    else
+      # Google Sheets Logging nach konfiguriertem Tick-Intervall
+      self.gsheet_tick(total_kwh)
+    end
   end
 
   def web_sensor()
