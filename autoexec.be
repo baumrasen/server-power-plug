@@ -35,6 +35,7 @@ class ProxmoxWatchdog
   var last_power
   var prev_power
   var last_status_msg
+  var script_commit
 
   def init()
     self.simulate_freeze = false
@@ -47,13 +48,14 @@ class ProxmoxWatchdog
     self.last_power = 0.0
     self.prev_power = 0.0
     self.last_status_msg = "Booting_Watchdog"
+    self.script_commit = self.load_commit()
     
     # Konfiguration aus Datei laden
     self.load_config()
     
     tasmota.cmd("Power ON")
     tasmota.add_driver(self)
-    print("Proxmox-Watchdog: Gestartet (DRY_RUN=" .. str(self.dry_run) .. ").")
+    print("Proxmox-Watchdog: Gestartet (DRY_RUN=" .. str(self.dry_run) .. ", Commit " .. self.script_commit .. ").")
   end
 
   # Hilfsfunktion: Wert aus Map holen oder Fallback nutzen
@@ -126,16 +128,87 @@ class ProxmoxWatchdog
     print("Watchdog: Aktuelle Konfiguration in config.json gespeichert.")
   end
 
+  # Liest den beim letzten GitUpdate gespeicherten Commit (Kurz-SHA + Datum)
+  def load_commit()
+    if path.exists("autoexec.commit")
+      try
+        var f = open("autoexec.commit", "r")
+        var c = json.load(f.read())
+        f.close()
+        if c != nil && c.find("sha") != nil
+          var sha = str(c["sha"])
+          if size(sha) == 40 sha = sha[0..6] end
+          return sha .. (c.find("date") != nil ? " (" .. c["date"] .. ")" : "")
+        end
+      except .. as e, m
+      end
+    end
+    return "unbekannt"
+  end
+
+  # Zerlegt git_raw_url in [owner, repo, ref, file]. Unterstützt:
+  #   https://github.com/<owner>/<repo>/raw/[refs/heads/]<ref>/<file>
+  #   https://raw.githubusercontent.com/<owner>/<repo>/[refs/heads/]<ref>/<file>
+  def parse_git_url()
+    var p = string.split(self.git_raw_url, "/")
+    if size(p) < 7 return nil end
+    var i = 5
+    if p[2] == "github.com"
+      if p[5] != "raw" return nil end
+      i = 6
+    elif p[2] != "raw.githubusercontent.com"
+      return nil
+    end
+    if p[i] == "refs" && size(p) > i + 3
+      i += 2
+    end
+    if size(p) <= i + 1 return nil end
+    return [p[3], p[4], p[i], p[i + 1 .. size(p) - 1].concat("/")]
+  end
+
+  # Fragt über die GitHub-API den aktuellen Commit-SHA des Branches ab
+  def fetch_commit_sha(owner, repo, ref)
+    tasmota.gc()
+    var wc = webclient()
+    wc.set_timeouts(8000, 8000)
+    wc.begin(string.format("https://api.github.com/repos/%s/%s/commits/%s", owner, repo, ref))
+    wc.add_header("Accept", "application/vnd.github.sha")
+    var code = wc.GET()
+    var sha = (code == 200) ? string.tr(wc.get_string(), " \r\n", "") : ""
+    wc.close()
+    return (size(sha) == 40) ? sha : nil
+  end
+
   def update_from_git()
     if self.git_raw_url == ""
       print("Watchdog: Keine git_raw_url in config.json hinterlegt!")
       return false
     end
     print("Watchdog: Lade neueste autoexec.be von Git...")
+
+    # Commit-SHA ermitteln und die Datei exakt zu diesem Commit laden.
+    # Das umgeht zugleich den ~5-minütigen Cache von GitHub-Raw-URLs.
+    var url = self.git_raw_url
+    var sha = nil
+    var g = self.parse_git_url()
+    if g != nil
+      try
+        sha = self.fetch_commit_sha(g[0], g[1], g[2])
+      except .. as e, m
+        print("Watchdog: GitHub-API Fehler:", e, m)
+      end
+      if sha != nil
+        url = string.format("https://raw.githubusercontent.com/%s/%s/%s/%s", g[0], g[1], sha, g[3])
+        print("Watchdog: Neuester Commit:", sha[0..6])
+      else
+        print("Watchdog: Commit-SHA nicht ermittelbar, nutze git_raw_url direkt.")
+      end
+    end
+
     var code = -1
     try
       # urlfetch folgt dem GitHub-Redirect, wirft bei Fehlern aber eine Exception
-      code = tasmota.urlfetch(self.git_raw_url, "autoexec.tmp")
+      code = tasmota.urlfetch(url, "autoexec.tmp")
     except .. as e, m
       print("Watchdog: Git-Download fehlgeschlagen:", e, m)
     end
@@ -149,6 +222,10 @@ class ProxmoxWatchdog
         out.write(content)
         out.close()
         path.remove("autoexec.tmp")
+        # Installierten Commit merken (wird im Hauptmenü angezeigt)
+        var cf = open("autoexec.commit", "w")
+        cf.write(json.dump({"sha": sha != nil ? sha : "unbekannt", "date": tasmota.time_str(tasmota.rtc()["local"])}))
+        cf.close()
         print("Watchdog: Git-Update erfolgreich! Lade Skript neu (config.json bleibt erhalten)...")
         tasmota.set_timer(500, / -> load("autoexec.be"))
         return true
@@ -382,8 +459,10 @@ class ProxmoxWatchdog
     var msg = string.format(
       "{s}Watchdog Modus{m}%s{e}" ..
       "{s}PVE Watchdog Status{m}%s{e}" ..
-      "{s}PVE Fehlerzähler{m}%d / %d (API bei %d){e}",
-      mode_str, self.last_status_msg, self.fail_count, self.hard_threshold, self.soft_threshold
+      "{s}PVE Fehlerzähler{m}%d / %d (API bei %d){e}" ..
+      "{s}Skript-Commit{m}%s{e}",
+      mode_str, self.last_status_msg, self.fail_count, self.hard_threshold, self.soft_threshold,
+      self.script_commit
     )
     tasmota.web_send_decimal(msg)
   end
