@@ -267,6 +267,7 @@ class ProxmoxWatchdog
       print(string.format("Watchdog [TROCKENLAUF]: STUFE 2 (%s) - Würde Relais für %ds ausschalten!", reason, self.off_time_s))
       self.last_status_msg = "DRYRUN_PowerCycle_" .. reason
       self.push_kuma("up", self.last_status_msg)
+      self.push_gsheet_now()
       tasmota.set_timer(self.off_time_s * 1000, / -> self.restore_power())
       return
     end
@@ -277,6 +278,24 @@ class ProxmoxWatchdog
     
     tasmota.cmd("Power OFF")
     tasmota.set_timer(self.off_time_s * 1000, / -> self.restore_power())
+    # Power-Cycle sofort in Google Sheets protokollieren (nach dem Ausschalten,
+    # damit der langsame TLS-Request das Abschalten nicht verzögert)
+    self.push_gsheet_now()
+  end
+
+  # Google Sheets sofort beschreiben (unabhängig vom Tick-Intervall)
+  def push_gsheet_now()
+    self.gsheet_tick_count = 0
+    self.push_gsheet(self.get_energy_data()[1])
+  end
+
+  # Google Sheets im konfigurierten Tick-Intervall beschreiben
+  def gsheet_tick(total_kwh)
+    self.gsheet_tick_count += 1
+    if self.gsheet_tick_count >= self.gsheet_interval_ticks
+      self.gsheet_tick_count = 0
+      self.push_gsheet(total_kwh)
+    end
   end
 
   def restore_power()
@@ -291,6 +310,7 @@ class ProxmoxWatchdog
     self.soft_reboot_sent = false
     self.reboot_locked = true 
     self.last_status_msg = "Wait_For_PVE_Boot"
+    self.push_gsheet_now()
   end
 
   def every_second()
@@ -310,6 +330,7 @@ class ProxmoxWatchdog
       self.cooldown_count -= 1
       self.last_status_msg = string.format("Boot_Cooldown_%d", self.cooldown_count)
       self.push_kuma("up", self.last_status_msg)
+      self.gsheet_tick(total_kwh)
       return
     end
 
@@ -350,11 +371,7 @@ class ProxmoxWatchdog
     self.push_kuma("up", self.last_status_msg)
 
     # Google Sheets Logging nach konfiguriertem Tick-Intervall
-    self.gsheet_tick_count += 1
-    if self.gsheet_tick_count >= self.gsheet_interval_ticks
-      self.gsheet_tick_count = 0
-      self.push_gsheet(total_kwh)
-    end
+    self.gsheet_tick(total_kwh)
   end
 
   def web_sensor()
